@@ -176,9 +176,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks
     basalt::prefill::Prefill::set_stream_all_min(o.peer_device >= 1 || split_mode ? basalt::prefill::Prefill::kStreamAllMinPeer
                                                                                   : basalt::prefill::Prefill::kStreamAllMinDefault);
-    // `--exp stream_all_min=N`: the threshold by hand, to measure where streaming every expert starts to pay on a link
-    if (const int64_t sam = (int64_t) basalt::core::exp_flag("stream_all_min", 0); sam > 0)
-        basalt::prefill::Prefill::set_stream_all_min(sam);
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;
@@ -383,6 +380,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
     }
+    // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own)
+    if (!(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
+        const int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
+                                                    basalt::prefill::Prefill::kStreamAllMinCap);
+        basalt::prefill::Prefill::set_stream_all_min(sam);
+        if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
+            basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
+                              (long long) sam, main_link_gbps);
+    }
+    // `--exp stream_all_min=N`: the threshold by hand, to measure where streaming every expert starts to pay on a link
+    if (const int64_t sam = (int64_t) basalt::core::exp_flag("stream_all_min", 0); sam > 0)
+        basalt::prefill::Prefill::set_stream_all_min(sam);
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)",
