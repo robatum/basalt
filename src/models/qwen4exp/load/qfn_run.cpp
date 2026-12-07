@@ -176,6 +176,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks
     basalt::prefill::Prefill::set_stream_all_min(o.peer_device >= 1 || split_mode ? basalt::prefill::Prefill::kStreamAllMinPeer
                                                                                   : basalt::prefill::Prefill::kStreamAllMinDefault);
+    // `--exp stream_all_min=N`: the threshold by hand, to measure where streaming every expert starts to pay on a link
+    if (const int64_t sam = (int64_t) basalt::core::exp_flag("stream_all_min", 0); sam > 0)
+        basalt::prefill::Prefill::set_stream_all_min(sam);
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;
