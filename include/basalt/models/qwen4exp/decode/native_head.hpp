@@ -21,8 +21,9 @@ public:
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
-    /// Allocates the head and queues its rows' read in `reads` (the caller's pass places them): the pack's head_i8
-    /// section (int8 rows rounded once from the BF16 head, the head's only form: weights() stays null) when it has one,
+    /// Allocates the head and queues its rows' read in `reads` (the caller's pass places them): the pack's int8 rows
+    /// (meta.head_i8, in the section it names, head_i8 by default; the head's only form: weights() stays null) when
+    /// it has them,
     /// else output.weight's GGUF blocks.
     bool load(const std::vector<std::string>& shards, const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads,
               std::string& err);

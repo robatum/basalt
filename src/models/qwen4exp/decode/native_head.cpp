@@ -127,7 +127,9 @@ bool NativeHead::planes_planned() const { return loaded() && type_ == 8 && basal
 bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err) {
     const Json* rec = mf.meta().get("head_i8");
     const Json *in = rec->get("in"), *out = rec->get("out"), *so = rec->get("scales_offset");
-    const FileRange r = mf.range("head_i8");
+    const Json* sec = rec->get("section");
+    // the record names its section (a merged head LoRA keeps the rows in head_lora); head_i8 when it does not
+    const FileRange r = mf.range(sec != nullptr && sec->is_string() ? sec->s : std::string("head_i8"));
     if (in == nullptr || out == nullptr || so == nullptr || r.empty() || (int64_t) in->u64() != n_in ||
         (int64_t) out->u64() != n_out || n_in % 128 != 0 || n_out % 128 != 0) {
         err = "native head: meta.head_i8 does not describe an int8 head of the canonical dimensions";
