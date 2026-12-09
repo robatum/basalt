@@ -146,6 +146,26 @@ int main() {
         check(g.in_bounds(*t, 0), "in_bounds");
     }
 
+    std::printf("2b. a tensor kept in another section (a merged head LoRA)\n");
+    {
+        const std::string hl(kTensorAlign, '\x5a');
+        const std::string hmeta =
+            R"({"format":"basalt","gguf_kv":{"general.architecture":"qwen4exp"},"tensors":{)"
+            R"("a.weight":{"type":"F32","type_id":0,"shape":[25],"bytes":100,"offset":0},)"
+            R"("output.weight":{"type":"F32","type_id":0,"shape":[8,4],"bytes":128,"offset":256,)"
+            R"("section":"head_lora"}}})";
+        const std::string hp = write_model(d.path / "hl.basalt", {{"meta", hmeta}, {"gguf", gg}, {"head_lora", hl}});
+        ModelFile hm;
+        std::string herr;
+        check(hm.open(hp, herr) && hm.load_meta(herr) && hm.register_gguf_view(herr),
+              "the head_lora pack opens: " + herr);
+        const basalt::GgufModel g(std::vector<std::string>{hp});
+        const basalt::TensorInfo* t = g.find("output.weight");
+        check(t && g.shard(0).data_start() + t->offset == hm.range("head_lora").offset + 256 &&
+                  g.shard(0).tensor_data(*t)[0] == (uint8_t) 0x5a,
+              "a tensor that names a section is read from that section");
+    }
+
     std::printf("3. the expert layout text and the hc8 table\n");
     {
         std::vector<uint8_t> text;

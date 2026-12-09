@@ -29,6 +29,9 @@
 //                            the drafter (the files of an mtp runtime directory)
 //   hc8                      the 8-bit copies of the hyper-connection matrices (model_file.hpp), required
 //   dspark/gguf              a DSpark drafter GGUF, whole; optional, meta.dspark records it
+//   head_lora                the output head with a LoRA merged (tools/convert/head_lora_attach.py): its int8 rows,
+//                            then its GGUF rows; meta.head_i8.section and meta.tensors['output.weight'].section name
+//                            it, meta.head_lora records the adapter; optional
 //   vision/mmproj            the vision projector GGUF, whole
 //   vision/<name>            anything else the vision sidecar reads
 #include <cstdint>
