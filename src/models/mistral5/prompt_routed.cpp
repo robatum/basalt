@@ -10,6 +10,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/queued_copy.hpp"
 
 #include <algorithm>
@@ -120,6 +121,37 @@ bool PromptPath::routed_pays(int rows) {
     // they measured fades a little with each read they refuse, and one is tried again.
     if (!judged_ && card_rows_ > 0) job_ms_ *= 0.99, card_ms_ *= 0.99;
     return judged_;
+}
+
+// The experts' tables as begin() wrote them, to the card.
+bool PromptPath::write_tables(cudaStream_t st) {
+    return cudaMemcpyAsync((void*) up_ptrs_, up_h_.data(), up_h_.size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+           cudaMemcpyAsync((void*) dn_ptrs_, dn_h_.data(), dn_h_.size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+           cudaStreamSynchronize(st) == cudaSuccess;
+}
+
+// Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
+// many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. False: begin() opens anew.
+bool PromptPath::take_open(cudaStream_t st, int rows) {
+    // narrower chunks than the read: each takes a pass of its own (one chunk a pass) or a routed read of its own
+    const bool routed = staging_ && (rows <= rows_ || pass_slots() == 1) && routed_pays(std::min(rows, rows_));
+    const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
+    if (!routed && !pass) return false;
+    // the layers of a routed read before wrote their own entries: a pass reads its tables again
+    if (routed_ && !routed && !write_tables(st)) return false;
+    routed_ = routed;
+    return true;
+}
+
+void PromptPath::routed_end() {
+    if (cpu_pending_) cpu_fut_.wait(), cpu_pending_ = false;
+    if (r_layers_)
+        basalt::log::info("basalt mistral5", "prompt path: a routed read, %.0f experts a layer copied in, the pool computed %.0f of the %.0f pairs "
+                          "off the card (%.3f ms a copy, %.3f ms a job, %.1f us a row until the choices are back)",
+                          (double) r_copies_ / r_layers_, (double) r_cpu_ / r_layers_, (double) r_off_ / r_layers_, copy_ms_, job_ms_,
+                          card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0.);
+    r_layers_ = r_copies_ = r_cpu_ = r_off_ = 0;
+    routed_ = false;
 }
 
 void PromptPath::routed_close() {
