@@ -226,6 +226,9 @@ int main() {
         ++failures;
     };
     boundary(0, experts, 0, 50 * GiB, 60 * GiB);                             // copies on the card: no spare place
+    ask.req.kv_host_vmm = true;                                              // the KV cells in RAM go before the room
+    boundary(0, experts, 0, 50 * GiB, 60 * GiB);
+    ask.req.kv_host_vmm = false;
     boundary(experts * unit - 1, experts - 86, unit, 41 * GiB, 60 * GiB);    // homes: one a layer
     ask.req.resident_budget = 0;
     available = 12 * GiB;
