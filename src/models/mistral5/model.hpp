@@ -242,6 +242,8 @@ private:
     void* dense_buf(uint64_t bytes);
     bool pack_paired_downs(int rank, std::string& err);
     bool draft_vocab(std::string& err);
+    bool stage_encoder(const model::LoadRequest& req, uint64_t buffers, uint64_t vram_reserve,
+                       const core::ExpertTier::Reserve& keep, std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     // model_tp2.cpp: --gpu-mode tensor
@@ -384,6 +386,12 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
                   const std::vector<ExpertLayer>& layers, uint64_t free_b);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve).
 core::ExpertTier::Reserve tier_reserve(const Sizing& sizing);
+/// The RAM a start wants beside the image encoder's layers: `buffers`, the experts that no card homes, as the tier and the routed
+/// reads after it count them (ExpertTier::open, routed_room_opens), and the tier's allowance above the reserve. `card`: the card's
+/// free bytes, of which `keep` stays free beside its homes. 0 where the free RAM does not decide the experts' places, or a second
+/// card holds some.
+uint64_t ram_beside_encoder(const model::LoadRequest& req, const Geometry& g, const std::vector<ExpertLayer>& experts,
+                            const platform::HostMemory& hm, uint64_t buffers, uint64_t card, const core::ExpertTier::Reserve& keep);
 /// Card bytes of the verify head's 2-bit copy and scratch on one card, 0 when the start skips them: the head's shape has no
 /// such kernel, or beside them the `free` bytes the weights leave would not hold the reserve, the context and the fewest
 /// expert slots the tier opens with (or the `expert_cache` the user gave).

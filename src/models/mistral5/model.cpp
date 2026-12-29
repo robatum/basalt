@@ -11,6 +11,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -31,6 +32,7 @@
 #include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
 
@@ -572,14 +574,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
-    // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
-    if (req.vision) {
-        if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err, platform::ram_reserve())) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
-                          "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) ImageEncoder::region_bytes(g) / (double) kGiB);
-    }
-
+    if (req.vision && !g.vision) return fail("--vision: the pack has no image encoder");
+    if (req.vision && !vis_.open(g, err)) return fail("vision: " + err);
     if (adapters() != nullptr && (!bank_.upload(err) || !bank_.holds(0, (int64_t) g.blocks.size(), true, err))) return fail(err);
 
     // the context: what the weights leave, less the card's spare
@@ -620,6 +616,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!vhead_scr_) return fail("the verify head's 2-bit copy: " + std::to_string(pb >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) V, (double) pb / (double) kMiB);
     }
+    if (req.vision && !stage_encoder(req, sz.kv_host_bytes, reserved, tier_reserve(sz), err)) return fail("vision: " + err);
     if (!open_tier(req, sz, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
@@ -631,6 +628,26 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_name(kv_), mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
+}
+
+// [vision] the encoder's weights in page-locked RAM, every layer where that leaves the experts theirs; an encode borrows its
+// buffers from the expert tier's slots. `buffers`: the host bytes the start still takes beside the experts; `vram_reserve`: what
+// the main card keeps free beside `keep`.
+bool Mistral5Model::stage_encoder(const model::LoadRequest& req, uint64_t buffers, uint64_t vram_reserve,
+                                  const core::ExpertTier::Reserve& keep, std::string& err) {
+    const Geometry& g = pack_.geo;
+    uint64_t card = 0, total = 0;
+    std::string why;
+    if (!core::device_memory(-1, card, total, why)) card = 0;
+    card -= std::min(card, vram_reserve);
+    platform::HostMemory hm;
+    if (!platform::host_available_memory(hm)) hm = {};   // no reading: no room, so the two buffers
+    if (!vis_.stage(pack_, fd_, err, platform::ram_reserve(), ram_beside_encoder(req, g, pack_.experts, hm, buffers, card, keep), &hm))
+        return false;
+    basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM%s, a picture takes %.2f GiB of the card "
+                      "while it is read", (double) vis_.weights_bytes() / (double) kGiB, vis_.layers_held() ? "" : ", its layers in the pack",
+                      (double) ImageEncoder::region_bytes(g) / (double) kGiB);
+    return true;
 }
 
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),

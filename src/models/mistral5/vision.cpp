@@ -146,7 +146,7 @@ struct ImageEncoder::Impl {
     bool pinned_all = false;
     int fd = -1;
     std::vector<std::array<uint64_t, 6>> layer_off;   // pack file offsets of each layer's 6 slices (when !pinned_all)
-    // Opened at staging, before the expert tier fills the card: cublasCreate takes device memory outside the encode's
+    // Opened before the expert tier fills the card: cublasCreate takes device memory outside the encode's
     // region, which a full card cannot give while a picture is read.
     cublasHandle_t blas = nullptr;
 
@@ -246,6 +246,7 @@ ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
+bool ImageEncoder::layers_held() const { return impl_ && impl_->pinned_all; }
 
 uint64_t ImageEncoder::region_bytes(const Geometry& g, int cols, int rows) {
     Impl m;
@@ -256,11 +257,19 @@ uint64_t ImageEncoder::region_bytes(const Geometry& g, int cols, int rows) {
 
 uint64_t ImageEncoder::staged_bytes(const Geometry& g) { return staged_bytes_ring(g); }
 
-bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ram_reserve,
+bool ImageEncoder::open(const Geometry& g, std::string& err) {
+    auto m = std::make_unique<Impl>();
+    if (!m->init(g, err) || !blas_ok(cublasCreate(&m->blas), "cublasCreate", err)) return false;
+    cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
+    impl_ = std::move(m);
+    return true;
+}
+
+bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ram_reserve, uint64_t planned,
                          const platform::HostMemory* hm_override) {
     const Geometry& g = pack.geo;
-    auto m = std::make_unique<Impl>();
-    if (!m->init(g, err)) return false;
+    if (!impl_ && !open(g, err)) return false;
+    auto m = std::move(impl_);   // back at the end: a refused read leaves nothing staged
     const int W = m->W, F = m->F, E = m->E, pp = 3 * m->patch * m->patch;
     LayerSlices& ls = m->ls;
     std::vector<Want> globals = {
@@ -281,7 +290,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
     }
     platform::HostMemory hm;
     const bool have_hm = hm_override ? (hm = *hm_override, true) : platform::host_available_memory(hm);
-    const bool try_full = have_hm && can_pin_all(g, hm, ram_reserve);
+    const bool try_full = have_hm && can_pin_all(g, hm, ram_reserve, planned);
     if (try_full && cudaHostAlloc((void**) &m->host, full_bytes, cudaHostAllocPortable) == cudaSuccess) {
         m->pinned_all = true;
         m->host_bytes = full_bytes;
@@ -353,8 +362,6 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
                 return false;
         }
     }
-    if (!blas_ok(cublasCreate(&m->blas), "cublasCreate", err)) return false;
-    cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
     impl_ = std::move(m);
     return true;
 }

@@ -53,9 +53,13 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
+    /// The card's part, which outlives an encode: for a start to call before it reads the free memory. `stage` does it too.
+    bool open(const Geometry& g, std::string& err);
     /// Stages the pack's v.* tensors (read from `fd`).
-    bool stage(const Pack& pack, int fd, std::string& err, uint64_t ram_reserve = 0,
+    bool stage(const Pack& pack, int fd, std::string& err, uint64_t ram_reserve = 0, uint64_t planned = 0,
                const platform::HostMemory* hm_override = nullptr);
+    /// Whether every layer is in RAM; else an encode reads them from the pack through the two buffers.
+    bool layers_held() const;
     bool staged() const { return impl_ != nullptr; }
     uint64_t weights_bytes() const;
     /// Full pinned size (all layers) and minimum 2-layer streaming ring size.
@@ -80,18 +84,20 @@ public:
         const uint64_t buffers = g.v_layers > 0 ? std::min<uint64_t>(2, (uint64_t) g.v_layers) * layer : 0;
         return globals + buffers;
     }
-    /// Whether host memory (including leaf/cgroup cap and `ram_reserve` via `platform::ram_usable`) allows pinning all layers.
-    static bool can_pin_all(const Geometry& g, const platform::HostMemory& hm, uint64_t ram_reserve) {
+    /// Whether host memory (including leaf/cgroup cap and `ram_reserve` via `platform::ram_usable`) allows pinning all layers beside
+    /// `planned`, the RAM the start wants for the rest (ram_beside_encoder). The experts are in it, since one the RAM lacks costs
+    /// every token, a layer read from the pack only a picture.
+    static bool can_pin_all(const Geometry& g, const platform::HostMemory& hm, uint64_t ram_reserve, uint64_t planned) {
         if (g.v_layers <= 2) return false;
         const uint64_t full = staged_bytes_full(g);
         constexpr uint64_t kPinHeadroom = 4ull << 30;
         const uint64_t usable = platform::ram_usable(hm, ram_reserve, /*page_locked=*/true);
-        return usable >= full + kPinHeadroom;
+        return usable >= full + std::max(planned, kPinHeadroom);
     }
     /// The page-locked bytes `stage` plans for this geometry and host memory state.
     static uint64_t staged_bytes(const Geometry& g);
-    static uint64_t staged_bytes(const Geometry& g, const platform::HostMemory& hm, uint64_t ram_reserve) {
-        return can_pin_all(g, hm, ram_reserve) ? staged_bytes_full(g) : staged_bytes_ring(g);
+    static uint64_t staged_bytes(const Geometry& g, const platform::HostMemory& hm, uint64_t ram_reserve, uint64_t planned) {
+        return can_pin_all(g, hm, ram_reserve, planned) ? staged_bytes_full(g) : staged_bytes_ring(g);
     }
     /// The device bytes an encode of a `cols x rows` cell picture takes (0 x 0: the largest picture of `g`).
     static uint64_t region_bytes(const Geometry& g, int cols = 0, int rows = 0);

@@ -5,12 +5,14 @@
 
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/shared_ram.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace {
 constexpr uint64_t GiB = 1ull << 30;
@@ -18,13 +20,21 @@ constexpr int layers = 28, experts = 512;
 constexpr uint64_t blob = 3342336;   // two MXFP4 matrices of 768 x 4096
 constexpr uint64_t unit = layers * blob;
 uint64_t available = 50 * GiB, container = ~uint64_t{0};
+uint64_t staging = 0;   // what a card keeps free for each expert a layer leaves off it
+bool reading = true, unified = false;
+std::string share_group;
 }  // namespace
+
+namespace basalt::core {
+bool current_device_unified_memory() { return unified; }
+std::string SharedRamRegion::env_group() { return share_group; }
+}  // namespace basalt::core
 
 namespace basalt::platform {
 bool host_available_memory(HostMemory& h, const std::string&, const std::string&, const std::string&) {
     h.host_available = h.host_pinnable = h.available = h.pinnable = available;
     h.cgroup_available = container;
-    return true;
+    return reading;
 }
 uint64_t total_physical_memory() { return 64 * GiB; }
 uint64_t ram_reserve() { return 2 * GiB; }
@@ -62,7 +72,7 @@ bool open_pack(const std::string& path, Pack& p, std::string&) {
         p.geo.v_width = 1024;
         p.geo.v_ff = 4096;
         p.geo.v_patch = 16;
-        p.geo.v_layers = 4;
+        p.geo.v_layers = 96;
     }
     p.geo.n_moe = layers;
     p.geo.n_expert = experts;
@@ -91,6 +101,7 @@ core::ExpertTier::Reserve tier_reserve(const Sizing&) {
     core::ExpertTier::Reserve r;
     r.copies = GiB;
     r.homes = r.beside_homes = 6 * GiB;   // no extra slots past the homes
+    r.per_off = staging;
     return r;
 }
 uint64_t cell_bytes(const Geometry&, KvFmt, bool) { return 0; }
@@ -289,6 +300,123 @@ int main() {
                          (unsigned long long) p_dev.host.pinned, (unsigned long long) p_host.host.pinned);
             ++failures;
         }
+    }
+    // The image encoder's layers go to RAM exactly where the tier, sized beside them, still finds every expert a place and the
+    // routed reads their room. The routed room itself stays out of these plans (--reproducible).
+    {
+        using namespace basalt::models::mistral5;
+        Pack pack;
+        std::string err;
+        open_pack("vision", pack, err);
+        const uint64_t ring = ImageEncoder::staged_bytes_ring(pack.geo), full = ImageEncoder::staged_bytes_full(pack.geo);
+        const RoutedRoom routed = routed_room(experts, pack.geo.n_used, pack.geo.n_latent);
+        const uint64_t beside = full + basalt::core::pin_tracking_bytes(full) + routed.pinned() + routed.pageable;
+        basalt::model::MemoryAsk v;
+        v.req.paths = {"vision"};
+        v.req.vram_reserve_given = true;
+        v.req.vram_reserve_mib = 512;
+        v.req.reproducible = true;
+        v.cards = {{0, 0, 14 * GiB, 16 * GiB}};
+        v.context = 32768;
+        v.kv = "fp8";
+        MemoryPlan text, image;
+        const auto held = [&] {   // the encoder's bytes in RAM: every layer, or the two buffers
+            v.host_available = available;
+            text = image = {};
+            v.req.vision = false;
+            plan_memory(v, text);
+            v.req.vision = true;
+            plan_memory(v, image);
+            const uint64_t bytes = image.host.pinned - text.host.pinned;
+            if (!text.why.empty() || !image.why.empty() || (bytes != ring && bytes != full))
+                std::fprintf(stderr, "vision: %llu bytes, %s %s\n", (unsigned long long) bytes, text.why.c_str(), image.why.c_str()), ++failures;
+            return bytes == full;
+        };
+        const auto expect = [&](bool ram, uint64_t gib, const char* what) {
+            available = gib * GiB;
+            if (held() != ram) std::fprintf(stderr, "vision, %s: the layers %s\n", what, ram ? "stay in the pack" : "are in RAM"), ++failures;
+        };
+        // the page tables of the pinned tier, which the card keeps free (ExpertTier::open)
+        const auto tables = [&](uint64_t now) {
+            return basalt::core::pin_map_reserve_bytes(basalt::core::ram_tier_room(now - 2 * GiB, 2 * GiB, true), 0, experts * unit);
+        };
+        // beside both reserves, and a prompt's staging of what is off the card
+        const auto homes_of = [&](uint64_t free) { return (int64_t) ((free - GiB / 2 - 6 * GiB - experts * staging) / (unit - staging)); };
+        // `most`: the experts of a layer the card may keep
+        const auto follows_tier = [&](const char* what, int64_t most = experts) {
+            int in_ram = 0, in_pack = 0;
+            for (uint64_t mib = 8 << 10; mib < 80 << 10; mib += 96) {
+                const uint64_t now = mib << 20;
+                available = now;
+                const bool ram = held();
+                available = now - text.host.pinned - beside;   // what the tier is sized with after them
+                const uint64_t card = v.cards[0].free;
+                v.cards[0].free -= tables(now);
+                const int64_t homes = std::min(most, homes_of(v.cards[0].free));
+                (void) held();
+                v.cards[0].free = card;
+                const bool places = text.host.expert_bytes >= (uint64_t) (experts - homes) * unit;
+                (ram ? in_ram : in_pack) += 1;
+                if (ram == places) continue;
+                std::fprintf(stderr, "vision, %s, %llu MiB: the layers %s, %llu MiB of experts beside them\n", what, (unsigned long long) mib,
+                             ram ? "are in RAM" : "stay in the pack", (unsigned long long) (text.host.expert_bytes >> 20));
+                ++failures;
+                return;
+            }
+            if (in_ram == 0 || in_pack == 0) std::fprintf(stderr, "vision, %s: one answer for every size\n", what), ++failures;
+        };
+        follows_tier("a card with some of the experts");
+        v.req.expert_cache = 12 * layers;
+        follows_tier("fewer experts on the card by the user's count", 12);
+        v.req.expert_cache = 0;
+        v.cards[0] = {0, 0, 31 * GiB, 32 * GiB};
+        follows_tier("a card with half of the experts");
+        staging = 2 * blob;
+        follows_tier("a card that keeps room for a prompt's experts");
+        staging = 0;
+        container = 42 * GiB;
+        expect(true, 64, "a container that holds both");
+        container = 26 * GiB;
+        expect(false, 64, "a container that holds the experts alone");
+        container = ~uint64_t{0};
+        v.cards = {{0, 0, 14 * GiB, 16 * GiB}, {1, 1, 23 * GiB, 24 * GiB}};
+        v.req.gpus.mode = basalt::program::GpuMode::Peer;
+        v.req.gpus.cards.resize(2);
+        v.req.gpus.cards[1].device = 1;
+        expect(true, 12, "a second card");
+        v.req.gpus = {};
+        v.cards.resize(1);
+        v.req.resident_budget = 45 * GiB;
+        expect(false, 43, "a budget that holds every expert, and RAM for them alone");
+        expect(true, 52, "a budget that holds every expert");
+        v.req.resident_budget = 0;
+        // where the free RAM does not decide the experts' places, 4 GiB beside the layers are enough
+        expect(false, 12, "RAM for the layers and the headroom alone");
+        v.req.resident_budget = 20 * GiB;
+        expect(true, 12, "a budget below the experts");
+        expect(false, 8, "a budget below the experts, and no headroom");
+        v.req.resident_budget = 0;
+        v.req.diag_tier_ram = 200;
+        expect(true, 12, "a given RAM tier");
+        v.req.diag_tier_ram = -1;
+        v.req.diag_tier_vram = 20;
+        expect(true, 12, "a given VRAM tier");
+        v.req.diag_tier_vram = -1;
+        v.req.mmap_experts = true;
+        expect(true, 12, "mapped experts");
+        v.req.mmap_experts = false;
+        share_group = "pool";
+        expect(true, 12, "a replica of a pool");
+        share_group.clear();
+        unified = true;
+        expect(true, 12, "a card that shares the RAM");
+        unified = false;
+        reading = false;
+        expect(false, 64, "no reading of the free RAM");
+        reading = true;
+        v.cards[0] = {0, 0, 94 * GiB, 96 * GiB};
+        expect(true, 10, "every expert on the card");
+        expect(false, 9, "every expert on the card, and little RAM");
     }
     // Tensor mode stages the image encoder in host memory before fitting the expert store.
     {

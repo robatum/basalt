@@ -7,8 +7,11 @@
 #include "models/mistral5/routed_split.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/shared_ram.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -256,7 +259,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const uint64_t pin = have_hm ? hm.pinnable : ask.host_available;
     // plan_tp2 stages the encoder before opening the expert store. The dry run has not paid for it yet.
     if (req.vision && g.vision)
-        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve())
+        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve(), 0)
                                  : ImageEncoder::staged_bytes_ring(g);
     const bool store_mtp = layers == g.n_moe + 1;
     TpSlotSplit sp, sp_full;
@@ -289,6 +292,28 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
 }
 
 }  // namespace
+
+uint64_t ram_beside_encoder(const model::LoadRequest& req, const Geometry& g, const std::vector<ExpertLayer>& experts,
+                            const platform::HostMemory& hm, uint64_t buffers, uint64_t card, const core::ExpertTier::Reserve& keep) {
+    // not counted: experts that the user maps or places, a pool's (its replicas may share one copy), those in memory the card shares or on a second card
+    if (req.mmap_experts || req.diag_tier_ram >= 0 || req.diag_tier_vram >= 0 || !core::SharedRamRegion::env_group().empty() ||
+        core::current_device_unified_memory() || req.gpus.cards.size() > 1)
+        return 0;
+    const uint64_t reserve = platform::ram_reserve(), extra = core::plan_reserve(reserve) - reserve;
+    uint64_t one_each = 0;
+    for (const ExpertLayer& e : experts) one_each += e.blob_bytes;
+    uint64_t left = (uint64_t) g.n_expert * one_each;
+    // the card keeps the page tables of the pinned tier free
+    const uint64_t tables = core::pin_map_reserve_bytes(core::ram_tier_room(hm, reserve, true, extra), req.resident_budget, left);
+    const auto beside = [](uint64_t free, uint64_t kept) { return free > kept ? free - kept : 0; };
+    int64_t homes = core::policy::homes_beside(beside(card, tables), keep.homes, one_each, keep.per_off, g.n_expert);
+    if (req.expert_cache > 0) homes = std::min(homes, req.expert_cache / (int64_t) experts.size());
+    left -= std::min(left, (uint64_t) homes * one_each);
+    if (req.resident_budget > 0 && req.resident_budget < left) return 0;   // the user leaves the others in the pack
+    const RoutedRoom routed = routed_room(g.n_expert, g.n_used, g.n_latent);
+    const uint64_t tier = left + one_each;   // a spare place a layer
+    return buffers + tier + core::pin_tracking_bytes(tier + ImageEncoder::staged_bytes_full(g)) + extra + routed.pinned() + routed.pageable;
+}
 
 uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing) {
     const Geometry& g = pack.geo;
@@ -415,16 +440,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
-    if (req.vision) {
-        if (!g.vision) {
-            p.why = "mistral5: --vision: the pack has no image encoder";
-        } else {
-            platform::HostMemory vis_hm;
-            const bool have_hm = platform::host_available_memory(vis_hm);
-            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
-                                     : ImageEncoder::staged_bytes_ring(g);
-        }
-    }
+    if (req.vision && !g.vision) p.why = "mistral5: --vision: the pack has no image encoder";
     c.weights = w_bytes + adapters.dense;
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
@@ -464,7 +480,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.resident_budget = req.resident_budget;
     if (req.mmap_experts) t.diag_tier_ram = 0;
     platform::HostMemory hm;
-    if (platform::host_available_memory(hm)) {
+    const bool have_hm = platform::host_available_memory(hm);
+    if (req.vision && g.vision) {
+        const uint64_t card = available > c.reserve ? available - c.reserve : 0;
+        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve(),
+                                                              ram_beside_encoder(req, g, experts, hm, p.host.pinned, card, r))
+                                 : ImageEncoder::staged_bytes_ring(g);
+    }
+    if (have_hm) {
         t.host_available = hm.shared_room(true);
         t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;

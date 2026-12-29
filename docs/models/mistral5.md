@@ -224,9 +224,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
-page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
-when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, of which a picture borrows up to 0.85
+GiB until the answer starts. Its weights (3.1 GiB) are in page-locked RAM where that leaves the experts theirs (tensor mode: 4 GiB
+beside them), else read from the pack for each picture. `--vision cpu` and a GPU number are refused; without it an image request
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
 
