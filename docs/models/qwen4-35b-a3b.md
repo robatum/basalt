@@ -16,7 +16,7 @@ and RadixArk's DFlash 2 drafter:
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
 dense projections are int8 rows with one FP32 scale each, and the decode windows' output head an int8 copy of the same kind; the
 hyper-connections are read as FP8 rows (E4M3, one BF16 scale each); the n-gram table is IQ4_NL, which is most of the file and is read from the
-SSD (or from RAM with `--ple-io ram`); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
+SSD (or from RAM, see `--ple-io` below); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
 inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b.md).
 
 Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoint
@@ -38,7 +38,7 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis 
 | `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.50 | 9.52 GiB | 24.68 GiB | 8 GB |
 | `Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt` | 2.00 | 7.65 GiB | 22.80 GiB | 6–8 GB |
 
-Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), the `10.73 GiB` n-gram table stays on NVMe (`0 GiB` extra RAM/VRAM); `--ple-io ram` locks it in host RAM.
+Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct`, the `10.73 GiB` n-gram table stays on NVMe (`0 GiB` extra RAM/VRAM); `--ple-io ram` locks it in host RAM; without the flag a server also uses [free RAM the system can take back](#direct-n-gram-row-cache).
 
 EXL3/STQ packs run on one GPU or with `--gpu-mode peer`: a peer holds experts and computes their rows in every decode window (uniform-rate layers on the device-planned tail through the peer's persistent kernel; mixed-rate layers and windows wider than that tail's table run their share through the host-planned path, then the CPU pool); during prompts the peer's experts are computed on the main card from their blobs (no peer prompt share yet). `split` is refused at start (see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples). On one GPU:
 
@@ -117,7 +117,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 
 | Setting | What it does here |
 | --- | --- |
-| `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
+| `--ple-io direct` or `ram` | `direct` reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. Without the flag they come from the SSD too, and a server on one card also takes those from the system's file cache that it holds ([below](#direct-n-gram-row-cache)). A rotational disk needs `ram`. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dmtp` when the pack has DMTP and MTP on one card or beside a peer, otherwise `dflash2` if present, then `mtp`. `--spec` defaults to 8, or up to 32 for a server built for sm_89 with DFlash 2 and prompt lookup, one card, one slot, the whole KV cache in VRAM, no adapter, no `--loop`, no `--mtp-max-t` and no `--expert-cache` count: the widest of 32, 24 and 16 rows that keeps every expert in VRAM, else 8; `0` turns drafting off ([drafting](#drafting)). |
@@ -131,8 +131,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 
 ## Memory and cards
 
-- **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read from the SSD as they
-  are needed (`--ple-io ram` locks the table in RAM instead, which reads its rows faster and takes the RAM).
+- **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read as they are needed, from the
+  SSD or from [free RAM](#direct-n-gram-row-cache) (`--ple-io ram` locks the table in RAM instead, which reads its rows faster and takes the RAM).
 - **16 GB cards:** the experts that do not fit stay in RAM in the shared expert tier, with the adaptive swaps placing the
   ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
@@ -176,6 +176,8 @@ With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down
 The index costs eight bytes per slot. Row storage grows in blocks of up to 4096 rows as requests arrive.
 Each group of eight slots evicts its least recently used row. Eviction reuses storage and closing the reader
 releases it. Set the limit to zero to skip caching.
+
+Without `--ple-io`, a server on one discrete card also reads the whole table into the system's file cache, in the background, and takes the rows found there from it instead of from the SSD (Linux). It reads beside the weights, or after them on a drive too slow for both, and pauses while the model asks for rows. It does so only when no expert is read from the SSD while the server runs, and only as long as the available RAM past the reserve holds the whole table. The system can take this RAM back for any program at any time (under WSL2 that means programs inside WSL2, not those of Windows); the rows it held are then read from the SSD, and once they are missed the server reads the table again in a quiet moment, at the earliest a minute after the last time, and each further time after a longer pause, up to about a quarter of an hour. `--ple-io direct` leaves the file cache alone.
 
 ## Drafting
 

@@ -2,14 +2,53 @@
 #include <future>
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../serve/admission.hpp"   // kSplitMinChunk
+#include "../meta.hpp"               // shape_of
 #include "context.hpp"
+#include "pin_plan.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::models::qwen4exp::generate {
+
+namespace {
+
+/// Reads the n-gram table into the system's file cache beside the start's pass. Every RAM budget is taken by then, so
+/// what is available, less the experts' copy while the pass may still be filling it, is free for the table. `loading` is
+/// true until the pass is over.
+void fill_table_cache(Context& context, std::shared_ptr<const std::atomic<bool>> loading) {
+    const auto& o = *context.o;
+    const auto& g = *context.g;
+    const auto& src = *context.src;
+    if (context.ple_table == nullptr) return;
+    const bool copied = src.complement_ready();
+    const int64_t lend_from = copied ? *context.lend_from : 0;   // without a copy, any expert that leaves the card is read from the file
+    int64_t file_experts = 0;
+    if (*context.srcp != context.arena_src)
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                file_experts += expert_from_file(src.has_resident(l, e), context.xcache->slot_of(l, e), lend_from);
+    const bool one_card = o.gpus.mode == basalt::program::GpuMode::One && !basalt::core::current_device_integrated();
+    if (!ple_file_cache({o.serve, shape_of(g) == kA3bShape, one_card, o.ple_io_given, file_experts})) return;
+
+    const uint64_t table = basalt::kernels::PleTable::table_bytes(o.model), reserve = basalt::platform::ram_reserve();
+    const uint64_t copy = copied ? src.resident_bytes() : 0;
+    (void) context.ple_table->fill_file_cache(
+        [=](bool begin) {
+            basalt::platform::HostMemory now;
+            if (!basalt::platform::host_available_memory(now)) return false;
+            if (!begin) return ple_file_cache_room(now.available, reserve, table);
+            return ple_file_cache_fits(now.available, reserve, loading->load() ? copy : 0, table,
+                                       now.cgroup_limit == ~uint64_t{0} ? 0 : now.cgroup_limit);
+        },
+        [loading] { return loading->load(); });
+}
+
+}  // namespace
 
 int split_plan(Context& context) {
     auto& o = *context.o;
@@ -379,6 +418,8 @@ int prompt_split(Context& context) {
         basalt::core::log_prompt_split("basalt generate", on);
     }
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
+    const auto loading = std::make_shared<std::atomic<bool>>(true);
+    fill_table_cache(context, loading);
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
     std::string draft_err;
     std::future<bool> draft;
@@ -393,6 +434,7 @@ int prompt_split(Context& context) {
     const bool placed = basalt::core::place_start(*context.loader, *context.reads, err);
     const bool prepared = !draft.valid() || draft.get();
     context.prepare_dmtp = {};
+    loading->store(false);
     if (!placed) return fatal_start_error("reading the model: " + err);
     if (!prepared) return fatal_start_error(draft_err);
     // a pool attacher's shared n-gram table was mapped at open but its owner's bytes are awaited only

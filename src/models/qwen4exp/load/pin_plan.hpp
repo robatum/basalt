@@ -186,4 +186,38 @@ inline bool check_file_tier_ssd_warning(uint64_t model_bytes, bool mmap_experts,
     return model_bytes > 0 && mmap_experts && !tp_active;
 }
 
+/// Whether an expert is read from the file while the server runs: RAM holds no copy of it, and it is off the card
+/// (`slot` < 0) or in one of the cache's last slots, which the prompt path borrows: those from `lend_from` on, none when
+/// that is negative. The RAM plan may leave some of them without a copy.
+inline bool expert_from_file(bool in_ram, int64_t slot, int64_t lend_from) {
+    return !in_ram && (slot < 0 || (lend_from >= 0 && slot >= lend_from));
+}
+
+/// Inputs deciding whether a start without --ple-io also reads the n-gram table into the system's file cache.
+struct PleFileCacheInputs {
+    bool serve = false;          ///< a server: it lives long enough to use it
+    bool a3b = false;            ///< the 35B-A3B
+    bool one_card = false;       ///< one discrete GPU runs the model
+    bool ple_io_given = false;
+    int64_t file_experts = 0;    ///< experts read from the file while the server runs: through the same cache
+};
+
+inline bool ple_file_cache(const PleFileCacheInputs& in) {
+    return in.serve && in.a3b && in.one_card && !in.ple_io_given && in.file_experts == 0;
+}
+
+/// Whether the RAM still holds the table, asked before every step of reading it. What is read already counts as
+/// available, so the whole table is compared each time: false once another program needs the RAM.
+inline bool ple_file_cache_room(uint64_t ram_available, uint64_t ram_reserve, uint64_t table_bytes) {
+    return table_bytes > 0 && ram_available > ram_reserve && ram_available - ram_reserve >= table_bytes;
+}
+
+/// Whether to begin: the table beside `copy` bytes of experts still to be read, and some RAM to spare, so that
+/// `ple_file_cache_room` still holds at the end: an eighth of the table or, where that is more, what a memory `limit`
+/// (0: none) counts as used of a filled cache (`cgroup_available_bytes`).
+inline bool ple_file_cache_fits(uint64_t ram, uint64_t ram_reserve, uint64_t copy, uint64_t table_bytes, uint64_t limit = 0) {
+    return ram > copy && ple_file_cache_room(ram - copy, ram_reserve, table_bytes) &&
+           ram - copy - ram_reserve - table_bytes >= std::max(table_bytes / 8, std::min(table_bytes / 2, limit / 64));
+}
+
 }  // namespace basalt::models::qwen4exp::generate

@@ -5,6 +5,8 @@
 #include "models/qwen4exp/load/profile_cache.hpp"
 #include "models/qwen4exp/serve/prompt_chunks.hpp"
 
+#include "basalt/platform/memory.hpp"
+
 #include <cstdio>
 
 using namespace basalt::models::qwen4exp::generate;
@@ -359,6 +361,50 @@ int main() {
         AutoPleInputs overflow = unified128;
         overflow.ram_reserve = ~uint64_t{0} - GiB;
         check(!auto_ple_in_ram(overflow), "auto PLE ram guards against unsigned overflow");
+    }
+
+    // the n-gram table in the system's file cache: which start asks for it, and how long there is room
+    {
+        const PleFileCacheInputs server{.serve = true, .a3b = true, .one_card = true, .ple_io_given = false, .file_experts = 0};
+        check(ple_file_cache(server), "a server on one discrete card fills the file cache");
+        const auto without = [&](auto change) {
+            PleFileCacheInputs in = server;
+            change(in);
+            return !ple_file_cache(in);
+        };
+        check(without([](PleFileCacheInputs& in) { in.serve = false; }), "file cache: not outside a server");
+        check(without([](PleFileCacheInputs& in) { in.a3b = false; }), "file cache: not for another model");
+        check(without([](PleFileCacheInputs& in) { in.one_card = false; }), "file cache: not on several cards or a unified one");
+        check(without([](PleFileCacheInputs& in) { in.ple_io_given = true; }), "file cache: never against --ple-io");
+        check(without([](PleFileCacheInputs& in) { in.file_experts = 1; }), "file cache: not beside experts on the SSD");
+
+        check(expert_from_file(false, -1, -1) && expert_from_file(false, -1, 90), "file cache: off the card and without a copy");
+        check(expert_from_file(false, 90, 90) && expert_from_file(false, 99, 90), "file cache: a lent place without a copy");
+        check(!expert_from_file(false, 89, 90) && !expert_from_file(false, 99, -1), "file cache: a place never lent needs no copy");
+        check(!expert_from_file(true, -1, 90) && !expert_from_file(true, 99, 90), "file cache: a copy in RAM");
+
+        check(ple_file_cache_room(13 * GiB, 2 * GiB, 11 * GiB), "file cache: room for exactly the table");
+        check(!ple_file_cache_room(13 * GiB - 1, 2 * GiB, 11 * GiB), "file cache: no room a byte short of it");
+        check(!ple_file_cache_room(GiB, 2 * GiB, MiB), "file cache: no room below the reserve");
+        check(!ple_file_cache_room(0, 0, GiB) && !ple_file_cache_room(64 * GiB, 0, 0), "file cache: nothing known, no room");
+        check(ple_file_cache_fits(20 * GiB, 2 * GiB, 9 * GiB, 8 * GiB), "file cache: begins with the copy and an eighth to spare");
+        check(!ple_file_cache_fits(20 * GiB - 1, 2 * GiB, 9 * GiB, 8 * GiB), "file cache: does not begin a byte short of it");
+        check(!ple_file_cache_fits(9 * GiB, 0, 9 * GiB, GiB) && !ple_file_cache_fits(8 * GiB, 0, 9 * GiB, GiB),
+              "file cache: the copy takes it all");
+        check(!ple_file_cache_fits(64 * GiB, 0, 0, 0), "file cache: no table, nothing to begin");
+        check(ple_file_cache_fits(14 * GiB, 2 * GiB, 0, 8 * GiB, 1024 * GiB), "file cache: half the table to spare is enough under any limit");
+        // under a memory limit, what it counts as used of the filled cache is spared too: begun is then not stopped
+        for (const uint64_t limit : {16 * GiB, 64 * GiB, 128 * GiB, 256 * GiB, 1024 * GiB}) {
+            uint64_t ram = 12 * GiB;
+            while (!ple_file_cache_fits(ram, 2 * GiB, 0, 8 * GiB, limit)) ram += 64 * MiB;
+            basalt::platform::CgroupMemoryStat full;
+            full.valid = true;
+            full.file = 8 * GiB;
+            full.current = limit - ram + full.file;
+            uint64_t left = 0;
+            check(ram <= limit && basalt::platform::cgroup_available_bytes(limit, full, left) &&
+                      ple_file_cache_room(left, 2 * GiB, 8 * GiB), "file cache: what began under a memory limit ends");
+        }
     }
 
     check(max_auto_prefill_chunk(1, true, false, 2 * MiB) == 16384 &&

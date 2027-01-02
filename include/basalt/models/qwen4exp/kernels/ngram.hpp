@@ -27,6 +27,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace basalt::core {
@@ -229,6 +230,9 @@ public:
 
     /// Starts the SSD keep-alive window again from now (see PleReader::rearm_keepalive).
     void rearm_keepalive();
+    /// Direct mode: fills the system's file cache with the table in the background, as long as `room` returns
+    /// true; on a slow drive it waits while `loading` does (see PleReader::fill_file_cache). False when it does not start.
+    bool fill_file_cache(std::function<bool(bool)> room, std::function<bool()> loading);
 
     /// Maps the ORIGINAL second GGUF shard read-only.  The tensor's data does NOT start at file offset 0:
     /// the manifest's `shard2_tensor.offset` is relative to the GGUF's DATA SECTION, and the header before it
