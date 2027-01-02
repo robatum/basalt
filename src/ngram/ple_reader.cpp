@@ -1,5 +1,6 @@
 // src/ngram/ple_reader.cpp - see include/basalt/ngram/ple_reader.hpp.
 #include "basalt/ngram/ple_reader.hpp"
+#include "table_file_cache.hpp"
 
 #include "basalt/core/progress.hpp"
 #include "basalt/core/spin_wait.hpp"
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -196,8 +198,13 @@ struct Miss {
     uint8_t* dst;
 };
 
-constexpr size_t LANES = 3;          // readers beside this one for a wide ticket
-constexpr size_t WIDE_ROWS = 4000;   // missed rows from which a ticket is wide
+constexpr size_t LANES = 3;           // readers beside this one for a wide ticket
+constexpr size_t WIDE_ROWS = 4000;    // missed rows from which a ticket is wide
+constexpr size_t COPIERS = LANES + 1; // threads that copy a wide ticket's rows from the file cache, the caller's included
+constexpr size_t FOUND_BATCH = 1024;  // rows from the file cache put into the row cache under one lock hold
+constexpr size_t GONE_PAUSE = 16;     // rows asked for in vain, less those of tickets without, before none are asked for
+constexpr double GONE_US = 1e6;       // how long none ask then
+constexpr double QUIET_US = 100e3;    // time without a ticket after which the file cache is filled further
 
 struct TicketState {
     uint32_t pending = 0;  // jobs not yet completed
@@ -219,10 +226,11 @@ void diag_open_reader(std::FILE* f) {
 
 }  // namespace
 
-// THREADING. One worker thread owns every DirectFile call: it submits queued jobs
-// and reaps completions, so `issue` on the caller's thread only builds jobs and wakes it (the per-read call
-// cost stays off the host loop). `mu` guards everything below except `file`, which only the worker touches
-// (plus `wake`, which is thread-safe), and `done_gen`. The worker holds `mu` only for bookkeeping: it moves queued
+// THREADING. One worker thread makes every read of `file`: it submits queued jobs
+// and reaps completions, so `issue` on the caller's thread copies the rows that the system's file cache holds and
+// for the others only builds jobs and wakes it (the per-read call cost stays off the host loop).
+// `mu` guards everything below except `file`, which only the worker reads from
+// (plus `wake`, which is thread-safe), `file_cache`, which guards itself, and `done_gen`. The worker holds `mu` only for bookkeeping: it moves queued
 // jobs into slots under it and submits them without it, so an `issue` or `collect` never waits out the submissions.
 // A slot taken from `free_slots` belongs to the worker until it returns it there.
 // A fast drive serves more pages than one thread can submit, reap and copy. So a wide ticket's pages are divided over
@@ -262,6 +270,9 @@ struct PleReader::Impl {
     double last_issue_us = 0;             // the last `issue`
     double last_read_us = 0;              // the last read that went out, rows or keep-alive
     uint64_t rng = 0x9E3779B97F4A7C15ull;
+    TableFileCache file_cache;            // `fill_file_cache`
+    size_t gone_rows = 0;                 // see GONE_PAUSE
+    double gone_until_us = 0;             // no row is asked of it before then
 
     bool stop = false;
     std::mutex mu;
@@ -580,6 +591,7 @@ struct PleReader::Impl {
     bool open_lanes();
     void divide(uint32_t id, const Miss* miss, size_t n);
     void absorb(ReaderStats& from);
+    size_t from_file_cache(Miss* miss, size_t n);
 };
 
 PleReader::PleReader() : impl_(new Impl) {}
@@ -672,7 +684,8 @@ void PleReader::close() {
         if (g_diag_reader == this) g_diag_reader = nullptr;
     }
     Impl& m = *impl_;
-    m.lanes.clear();                               // first: their workers put rows into this reader's cache
+    m.file_cache.stop();                           // first: its thread looks at the tickets, the lanes' too
+    m.lanes.clear();                               // next: their workers put rows into this reader's cache
     m.lanes_failed = false;
     if (m.worker.joinable()) {
         {
@@ -789,6 +802,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // the ticket is known before its reads are planned; it completes once every page it counts is read
     m.tickets[id].pending = 1;
     lk.unlock();
+    miss.resize(m.from_file_cache(miss.data(), miss.size()));
     try {
         if (miss.size() >= WIDE_ROWS && m.open_lanes()) m.divide(id, miss.data(), miss.size());
         else m.plan(id, miss.data(), miss.size());
@@ -994,6 +1008,32 @@ void PleReader::Impl::plan_reads(uint32_t id, const Miss* miss, size_t n_miss, s
     }
 }
 
+/// Copies the missed rows the system's file cache holds to where they belong and into the row cache. Returns how many
+/// are still missed: they are `miss`'s first then. After a few rows asked for in vain none are for a while.
+size_t PleReader::Impl::from_file_cache(Miss* miss, size_t n) {
+    if (file_cache.unfinished()) file_cache.missed();
+    if (file_cache.filled() == 0) return n;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (delay_us > 0 || last_issue_us < gone_until_us) return n;
+    }
+    const TableFileCache::Taken got = file_cache.take<COPIERS>(miss, n, row_bytes, n >= WIDE_ROWS);
+    if (got.gone > 0) file_cache.missed();
+    for (size_t i = got.left; i < n; i += FOUND_BATCH) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t j = i; j < std::min(n, i + FOUND_BATCH); ++j) cache.insert(miss[j].row, miss[j].dst);
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    stats.file_cache_rows += n - got.left;
+    if (got.in_vain() == 0) {
+        gone_rows -= std::min(gone_rows, TableFileCache::GONE_ROWS);
+    } else if ((gone_rows += got.in_vain()) >= GONE_PAUSE) {
+        gone_until_us = now_us() + GONE_US;
+        gone_rows = 0;
+    }
+    return got.left;
+}
+
 bool PleReader::ready(Ticket t) const {
     Impl& m = *impl_;
     std::vector<Ticket> parts;
@@ -1098,6 +1138,28 @@ void PleReader::rearm_keepalive() {
         if (m.keep_us > 0) m.last_issue_us = now_us();
     }
     m.cv_work.notify_all();
+}
+
+bool PleReader::fill_file_cache(std::function<bool(bool)> room, std::function<bool()> loading, double rest_us) {
+    Impl& m = *impl_;
+    const auto asked = [&m] {   // a ticket that nobody collects does not count
+        const auto reads = [](Impl& r) {
+            std::lock_guard<std::mutex> lk(r.mu);
+            return now_us() - r.last_issue_us < QUIET_US ||
+                   std::any_of(r.tickets.begin(), r.tickets.end(), [](const auto& t) { return t.second.pending != 0; });
+        };
+        if (reads(m)) return true;
+        std::lock_guard<std::mutex> lk(m.lanes_mu);
+        return std::any_of(m.lanes.begin(), m.lanes.end(), [&](const auto& lane) { return reads(*lane->impl_); });
+    };
+    return m.file.is_open() && m.file_cache.start(m.file, m.table_offset, m.table_offset + m.n_rows * m.row_bytes,
+                                                  {.room = std::move(room), .asked = asked, .loading = std::move(loading),
+                                                   .rest = std::chrono::microseconds((int64_t) rest_us)});
+}
+
+uint64_t PleReader::file_cache_bytes() const {
+    const uint64_t to = impl_->file_cache.filled();
+    return to == 0 ? 0 : to - impl_->table_offset;
 }
 
 void PleReader::set_injected_delay_us(double delay_us) {

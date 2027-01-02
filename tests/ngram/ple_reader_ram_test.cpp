@@ -116,6 +116,7 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     {
         CHECK(rd.open_ram(table.data(), n_rows, err, rb), "rb=%u: open_ram: %s", rb, err.c_str());
         CHECK(rd.is_open(), "rb=%u: is_open", rb);
+        CHECK(!rd.fill_file_cache([](bool) { return true; }), "rb=%u: a table in RAM goes to the file cache too", rb);
         CHECK(rd.row_bytes() == rb, "rb=%u: row_bytes", rb);
         CHECK(rd.ram_bytes() == expected_bytes, "rb=%u: ram_bytes=%llu want=%llu", rb,
               (unsigned long long) rd.ram_bytes(), (unsigned long long) expected_bytes);

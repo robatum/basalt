@@ -15,11 +15,15 @@
 //
 // The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
 // Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
+//
+// `fill_file_cache` also puts the table into the system's file cache, which is no memory of this process: a missed row
+// is then looked for there first, before `issue` returns, and only the rest goes to the SSD.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,6 +35,7 @@ inline constexpr uint32_t PAGE = 4096;
 struct ReaderStats {
     uint64_t requests = 0;        ///< rows asked for
     uint64_t cache_hits = 0;      ///< rows served from the row cache
+    uint64_t file_cache_rows = 0; ///< rows taken from the system's file cache (`fill_file_cache`)
     uint64_t dedup_rows = 0;      ///< rows that shared a page already being read in the same ticket
     uint64_t reads = 0;           ///< SSD read requests issued
     uint64_t bytes = 0;           ///< bytes read from the SSD
@@ -95,8 +100,20 @@ public:
     /// the window from `set_keepalive` still finds the SSD awake at the first request.
     void rearm_keepalive();
 
+    /// Reads the table through the system's file cache on a thread of its own, and from then on looks there first for
+    /// the rows it has come to. The reading waits while tickets are open and shortly after the last one, and while
+    /// `loading` returns true (the model is still being read) where the drive is too slow for both. `room` is asked
+    /// whether there is RAM to begin (true) and, before every step, to go on (false). Both are called on that thread.
+    /// The system takes the pages back as it needs them, and their rows are read from the SSD again. Once rows are missed
+    /// it reads the table again, `rest_us` after the last time at the earliest; each rest is longer, up to a limit.
+    /// False when there is nothing to fill or no way to do it (then every row is read as before). Call after `open`, at
+    /// most once.
+    bool fill_file_cache(std::function<bool(bool)> room, std::function<bool()> loading = {}, double rest_us = 60e6);
+    /// Bytes of the table `fill_file_cache` has come to.
+    uint64_t file_cache_bytes() const;
+
     /// Fault injection for tests: every read completes no earlier than
-    /// `delay_us` after it was issued. 0 disables.
+    /// `delay_us` after it was issued, and no row comes from the file cache. 0 disables.
     void set_injected_delay_us(double delay_us);
 
     /// Read with no ticket in flight (the worker updates these while reads are outstanding; with the keep-alive
