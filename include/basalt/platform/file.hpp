@@ -109,6 +109,12 @@ std::string temp_dir();
 /// for gigabytes is committing to a buffer of gigabytes.
 int64_t pread(int fd, void* dst, size_t n, uint64_t off);
 
+/// Reads up to `n` bytes at `off` from the system's file cache, without waiting for what it does not hold: fewer than
+/// `n` (0 for none) then, -1 where the read fails or the platform or the file system has no such read. The caller reads
+/// the bytes some other way. The system may start reading what it did not hold, and that start can wait for a place in
+/// a busy drive's queue, so a caller in a hurry stops after a few such answers.
+int64_t pread_cached(int fd, void* dst, size_t n, uint64_t off);
+
 /// Reads exactly `n` bytes at `off` by looping over `pread`'s short counts, a read a signal interrupted before it
 /// transferred anything being restarted. False when the file ends first or a read fails.
 bool pread_all(int fd, void* dst, uint64_t n, uint64_t off);

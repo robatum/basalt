@@ -76,6 +76,9 @@ public:
     /// read through the file cache with synchronous reads: such a read may start, end and land anywhere. `read_all` and
     /// `write_all` keep the contract either way.
     bool needs_alignment() const;
+    /// A descriptor of the caller's own (`close_fd`) on the same open file, whose reads go through the file cache with no
+    /// read-ahead of the system's own: pages it reads ahead are the first it takes back. -1 where the platform gives none.
+    int open_cached() const;
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }
 

@@ -188,6 +188,19 @@ int main() {
     for (size_t i = 0; i < 4; ++i) ov_sync_ok &= verify_page(rbuf.ptr + i * page, page, 5000 + 2 + i);
     check(ov_sync_ok, "sync read_all data matches overwritten pages");
 
+    // The second descriptor for reads through the system's file cache: there on Linux, refused elsewhere.
+    const int cached = f.open_cached();
+#if defined(__linux__)
+    check(cached >= 0, "open_cached gives a descriptor");
+    check(basalt::platform::pread(cached, rbuf.ptr, page, 0) == (int64_t) page && verify_page(rbuf.ptr, page, 100), "a read through the file cache");
+    std::memset(rbuf.ptr, 0, page);
+    const int64_t held = basalt::platform::pread_cached(cached, rbuf.ptr, page, 0);   // refused where the file system cannot say what it holds
+    check(held < 0 || (held == (int64_t) page && verify_page(rbuf.ptr, page, 100)), "a read that does not wait brings the same page or nothing");
+#else
+    check(cached < 0, "open_cached is refused");
+#endif
+    basalt::platform::close_fd(cached);
+
     // 4. Alignment and EOF / short-read rejection cases.
     check(!f.write_all(1, wbuf.ptr, page, err), "unaligned offset write_all rejected");
     check(!f.write_all(0, wbuf.ptr, page - 1, err), "unaligned length write_all rejected");

@@ -432,6 +432,7 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 bool DirectFile::needs_alignment() const { return !impl_->sync_reads; }
+int DirectFile::open_cached() const { return -1; }
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {

@@ -26,6 +26,7 @@
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
 #include <sys/file.h>  // ::flock
 #include <sys/stat.h>  // ::stat
+#include <sys/uio.h>   // ::preadv2
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
 
@@ -218,6 +219,8 @@ std::string temp_dir() {
     while (s.size() > 3 && (s.back() == '\\' || s.back() == '/')) s.pop_back();
     return s.empty() ? std::string(".") : s;
 }
+
+int64_t pread_cached(int, void*, size_t, uint64_t) { return -1; }
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     if (fd < 0) return -1;   // asking the CRT for a negative descriptor's handle stops the process here
@@ -459,6 +462,17 @@ std::string temp_dir() {
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     return (int64_t) ::pread(fd, dst, n, (off_t) off);
+}
+
+int64_t pread_cached(int fd, void* dst, size_t n, uint64_t off) {
+#if defined(RWF_NOWAIT)
+    const struct iovec io{dst, n};
+    const ssize_t got = ::preadv2(fd, &io, 1, (off_t) off, RWF_NOWAIT);
+    return got < 0 && errno == EAGAIN ? 0 : (int64_t) got;
+#else
+    (void) fd, (void) dst, (void) n, (void) off;
+    return -1;
+#endif
 }
 
 bool file_size(const std::string& path, uint64_t& out) {

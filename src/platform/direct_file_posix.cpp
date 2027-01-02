@@ -619,6 +619,12 @@ void DirectFile::close() {
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 bool DirectFile::needs_alignment() const { return true; }   // the buffered fallback keeps the contract of O_DIRECT
+int DirectFile::open_cached() const {
+    if (!is_open()) return -1;
+    const int fd = ::open(("/proc/self/fd/" + std::to_string(impl_->fd)).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) (void) posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    return fd;
+}
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
